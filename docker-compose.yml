@@ -1,0 +1,74 @@
+name: ai-ids
+
+services:
+  backend:
+    build:
+      context: ./backend
+    image: ai-ids-backend:1.0.0
+    environment:
+      APP_ENV: production
+      API_TOKEN: "${API_TOKEN:?Definis API_TOKEN dans le fichier .env}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-}"
+      TRUST_PROXY: "true"
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-300}"
+      EXPLAIN_RATE_LIMIT_PER_MINUTE: "${EXPLAIN_RATE_LIMIT_PER_MINUTE:-6}"
+      MAX_PCAP_MB: "${MAX_PCAP_MB:-25}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.8-flash}"
+      GEMINI_TIMEOUT: "${GEMINI_TIMEOUT:-60}"
+      OLLAMA_URL: "${OLLAMA_URL:-http://host.docker.internal:11434}"
+      OLLAMA_TIMEOUT: "${OLLAMA_TIMEOUT:-120}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      TZ: "${TZ:-Europe/Paris}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - aiids
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+      args:
+        VITE_DEMO_MODE: "true"
+        VITE_DEMO_FALLBACK: "false"
+    image: ai-ids-frontend:1.0.0
+    environment:
+      API_TOKEN: "${API_TOKEN:?Definis API_TOKEN dans le fichier .env}"
+      BACKEND_URL: "http://backend:8000"
+    ports:
+      - "${DASHBOARD_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - aiids
+
+networks:
+  aiids:
+    driver: bridge

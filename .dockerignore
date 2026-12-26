@@ -1,0 +1,14 @@
+node_modules
+dist
+.vscode
+.idea
+*.log
+.env
+.env.*
+backend/.venv
+backend/__pycache__
+backend/.env
+backend/tests
+backend/*.log
+MachineLearningCVE
+.sixth

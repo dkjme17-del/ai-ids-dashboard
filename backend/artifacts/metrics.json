@@ -1,0 +1,192 @@
+{
+  "trained_at": "2026-12-26T10:17:34.622063+00:00",
+  "duration_s": 37.0,
+  "rows": {
+    "train": 215140,
+    "val": 46102,
+    "test": 46102
+  },
+  "features": 69,
+  "params": {
+    "objective": "multi:softprob",
+    "num_class": 5,
+    "n_estimators": 300,
+    "max_depth": 7,
+    "learning_rate": 0.1,
+    "subsample": 0.9,
+    "colsample_bytree": 0.85,
+    "min_child_weight": 2,
+    "reg_lambda": 1.0,
+    "tree_method": "hist",
+    "n_jobs": -1,
+    "random_state": 42,
+    "eval_metric": "mlogloss",
+    "early_stopping_rounds": 30
+  },
+  "best_iteration": 181,
+  "accuracy": 0.999,
+  "balanced_accuracy": 0.949,
+  "f1_macro": 0.9486,
+  "f1_weighted": 0.999,
+  "per_class": {
+    "Normal": {
+      "precision": 0.9996,
+      "recall": 0.9988,
+      "f1": 0.9992,
+      "support": 26886
+    },
+    "DoS": {
+      "precision": 0.9996,
+      "recall": 0.9997,
+      "f1": 0.9997,
+      "support": 11991
+    },
+    "Probe": {
+      "precision": 0.9967,
+      "recall": 0.9998,
+      "f1": 0.9982,
+      "support": 4525
+    },
+    "R2L": {
+      "precision": 0.9955,
+      "recall": 0.9967,
+      "f1": 0.9961,
+      "support": 2692
+    },
+    "U2R": {
+      "precision": 0.75,
+      "recall": 0.75,
+      "f1": 0.75,
+      "support": 8
+    }
+  },
+  "u2r_cv_5fold": {
+    "folds": 5,
+    "precision": 0.92,
+    "recall": 0.807,
+    "f1": 0.8598,
+    "support": 57,
+    "auto_mitigation": false,
+    "note": "Évaluation 5-fold sur les 57 flux U2R complets ; remédiation auto désactivée (validation humaine requise)."
+  },
+  "thresholds": {
+    "Normal": 0.5,
+    "DoS": 0.92,
+    "Probe": 0.84,
+    "R2L": 0.85,
+    "U2R": 0.86
+  },
+  "binary_attack": {
+    "precision": 0.9984,
+    "recall": 0.9994,
+    "f1": 0.9989,
+    "roc_auc": 1.0,
+    "attack_support": 19216
+  },
+  "confusion_matrix": [
+    [
+      26855,
+      4,
+      15,
+      12,
+      0
+    ],
+    [
+      2,
+      11988,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      1,
+      4524,
+      0,
+      0
+    ],
+    [
+      8,
+      0,
+      0,
+      2683,
+      1
+    ],
+    [
+      2,
+      0,
+      0,
+      0,
+      6
+    ]
+  ],
+  "top_features_gain": [
+    {
+      "feature": "psh_flag_count",
+      "gain": 899.14
+    },
+    {
+      "feature": "bwd_packet_length_std",
+      "gain": 884.88
+    },
+    {
+      "feature": "bwd_packet_length_min",
+      "gain": 807.69
+    },
+    {
+      "feature": "min_packet_length",
+      "gain": 789.81
+    },
+    {
+      "feature": "bwd_packets_s",
+      "gain": 557.23
+    },
+    {
+      "feature": "subflow_fwd_packets",
+      "gain": 527.16
+    },
+    {
+      "feature": "fwd_psh_flags",
+      "gain": 418.29
+    },
+    {
+      "feature": "total_fwd_packets",
+      "gain": 410.79
+    },
+    {
+      "feature": "avg_bwd_segment_size",
+      "gain": 325.48
+    },
+    {
+      "feature": "packet_length_variance",
+      "gain": 207.76
+    },
+    {
+      "feature": "fin_flag_count",
+      "gain": 203.55
+    },
+    {
+      "feature": "bwd_header_length",
+      "gain": 199.71
+    },
+    {
+      "feature": "average_packet_size",
+      "gain": 188.74
+    },
+    {
+      "feature": "packet_length_std",
+      "gain": 174.73
+    },
+    {
+      "feature": "avg_fwd_segment_size",
+      "gain": 163.78
+    }
+  ],
+  "classes": [
+    "Normal",
+    "DoS",
+    "Probe",
+    "R2L",
+    "U2R"
+  ]
+}
