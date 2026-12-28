@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 import urllib.error
@@ -76,7 +77,10 @@ def _env_float(name: str, default: float, low: float, high: float) -> float:
 
 
 ALERT_INTERVAL_S = 1.2
-HISTORY = 200
+try:
+    HISTORY = max(200, min(50_000, int(os.environ.get("ALERT_HISTORY_LIMIT", "10000"))))
+except ValueError:
+    HISTORY = 10_000
 
 SEVERITY = {"Normal": "SAFE", "DoS": "CRITICAL", "Probe": "HIGH", "R2L": "MEDIUM", "U2R": "CRITICAL"}
 
@@ -242,6 +246,40 @@ class LLMUnavailable(RuntimeError):
     pass
 
 
+class HostBehaviorTracker:
+    """Sliding 60-second behavioral context per source IP (slow scan & burst detection)."""
+
+    def __init__(self, window_s: float = 60.0) -> None:
+        self.window_s = window_s
+        self._events: dict[str, deque[tuple[float, int, bool, int]]] = {}
+
+    def observe(self, src_ip: str, ts: float, dst_port: int, has_rst: bool, nbytes: int) -> dict:
+        q = self._events.setdefault(src_ip, deque())
+        if q and ts < q[-1][0] - self.window_s:
+            q.clear()
+        cutoff = ts - self.window_s
+        while q and q[0][0] < cutoff:
+            q.popleft()
+        q.append((ts, dst_port, has_rst, nbytes))
+        if len(self._events) > 2000:
+            stale = [ip for ip, dq in self._events.items() if not dq][:500]
+            for ip in stale:
+                self._events.pop(ip, None)
+        total = len(q)
+        unique_ports = len({ev[1] for ev in q if ev[1] > 0})
+        rst_count = sum(1 for ev in q if ev[2])
+        rst_ratio = round(rst_count / total, 2) if total else 0.0
+        return {
+            "flows_60s": total,
+            "unique_ports_60s": unique_ports,
+            "rst_ratio_60s": rst_ratio,
+            "slow_scan_detected": unique_ports >= 15,
+        }
+
+    def reset(self) -> None:
+        self._events.clear()
+
+
 class Engine:
     def __init__(self) -> None:
         self.meta = json.loads((ART / "meta.json").read_text(encoding="utf-8"))
@@ -255,9 +293,14 @@ class Engine:
         }
         self.model = joblib.load(ART / "model.joblib")
         self.booster = self.model.get_booster()
-        data = np.load(ART / "dataset.npz")
-        self.X_test = data["X_test"]
-        self.y_test = data["y_test"]
+        anomaly_path = ART / "anomaly_model.joblib"
+        self.anomaly_model = joblib.load(anomaly_path) if anomaly_path.is_file() else None
+        self.anomaly_threshold = float(
+            self.model_meta.get("anomaly_threshold", metrics_data.get("anomaly_threshold", -0.08))
+        )
+        with np.load(ART / "dataset.npz") as data:
+            self.X_test = data["X_test"].copy()
+            self.y_test = data["y_test"].copy()
         self.classes = self.meta["classes"]
         self.features = self.meta["features"]
         self.idx_of = {f: i for i, f in enumerate(self.features)}
@@ -277,6 +320,8 @@ class Engine:
         self.stats = {"total": 0, "threats": 0, "blocked": 0, "resolved": 0}
         self.source_mode = "replay"
         self.captured_flows_log: list[dict] = []
+        self.ip_tracker = HostBehaviorTracker(window_s=60.0)
+        self.feedback_count = 0
 
         self.llm_status = {"available": None, "model": None, "checked_at": 0.0}
         self.llm_cache: dict[int, dict] = {}
@@ -359,6 +404,12 @@ class Engine:
                 packets += float(row[j])
         return max(0, int(round(total))), max(0, int(round(packets)))
 
+    def _anomaly_score(self, row: np.ndarray) -> tuple[float | None, bool]:
+        if self.anomaly_model is None:
+            return None, False
+        score = round(float(self.anomaly_model.decision_function(row.reshape(1, -1))[0]), 4)
+        return score, bool(score < self.anomaly_threshold)
+
     def _build_actions_and_severity(self, cls: str, confidence: float) -> tuple[list[dict], str, bool, float]:
         threshold = self.thresholds.get(cls, DEFAULT_THRESHOLDS.get(cls, 0.80))
         low_confidence = cls != "Normal" and confidence < threshold
@@ -384,17 +435,26 @@ class Engine:
             alert_id = self.next_id
             self.next_id += 1
 
+            anom_score, _ = self._anomaly_score(row)
+            ip_addr = self._ip(row_idx, pred != 0)
+            port_num = self._port(row)
+            ip_ctx = self.ip_tracker.observe(ip_addr, time.time(), port_num, False, nbytes)
+
             alert = {
                 "id": alert_id,
                 "time": datetime.now().strftime("%H:%M:%S"),
-                "ip": self._ip(row_idx, pred != 0),
-                "port": self._port(row),
+                "ip": ip_addr,
+                "port": port_num,
                 "protocol": self._protocol(row),
                 "type": cls,
                 "severity": severity,
                 "confidence": conf,
                 "threshold": threshold,
                 "low_confidence": low_confidence,
+                "anomaly_score": anom_score,
+                "anomaly_detected": False,
+                "ip_context": ip_ctx,
+                "analyst_feedback": None,
                 "bytes": nbytes,
                 "packets": npackets,
                 "shap": shap,
@@ -402,9 +462,9 @@ class Engine:
                 "llm_source": "template",
                 "actions": actions,
                 "ground_truth": self.classes[int(self.y_test[row_idx])],
+                "_features": row.astype(np.float32).tolist(),
             }
             alert["explanation"] = template_explanation(alert)
-            alert["_row"] = row
 
             self.alerts[alert_id] = alert
             self.order.appendleft(alert_id)
@@ -422,15 +482,47 @@ class Engine:
     def ingest_flow(self, flow: Flow, source_label: str = "PCAP réel") -> dict:
         with self.lock:
             row = flow.to_feature_vector(self.features)
+            nbytes = sum(flow.fwd_lens) + sum(flow.bwd_lens)
+            npackets = len(flow.fwd_lens) + len(flow.bwd_lens)
+            has_rst = any(f & 0x04 for f in (flow.fwd_flags + flow.bwd_flags))
+            ip_ctx = self.ip_tracker.observe(flow.src_ip, flow.last_time, flow.dst_port, has_rst, nbytes)
+
             proba = self.model.predict_proba(row.reshape(1, -1))[0]
             pred = int(np.argmax(proba))
             cls = self.classes[pred]
             conf = round(float(proba[pred]), 4)
-            actions, severity, low_confidence, threshold = self._build_actions_and_severity(cls, conf)
-            shap = self._shap(row, pred)
+            orphan_teardown = flow.is_orphan_tcp_teardown and not ip_ctx["slow_scan_detected"]
 
-            nbytes = sum(flow.fwd_lens) + sum(flow.bwd_lens)
-            npackets = len(flow.fwd_lens) + len(flow.bwd_lens)
+            # 1) Filter mid-stream 2-packet TCP FIN/ACK close fragments (prevents false Slowloris hits on slice edges)
+            if orphan_teardown and cls != "Normal":
+                pred = 0
+                cls = "Normal"
+                conf = round(max(float(proba[0]), 0.98), 4)
+
+            # 2) Sliding 60s behavioral correlation: slow multi-port scan from same source IP
+            slow_scan_escalated = False
+            if cls == "Normal" and ip_ctx["slow_scan_detected"] and "Probe" in self.classes:
+                pred = self.classes.index("Probe")
+                cls = "Probe"
+                conf = max(conf, 0.78)
+                slow_scan_escalated = True
+
+            actions, severity, low_confidence, threshold = self._build_actions_and_severity(cls, conf)
+            if slow_scan_escalated:
+                low_confidence = True
+                severity = "LOW"
+                for a in actions:
+                    a["auto"] = False
+
+            # 3) Stage-2 unsupervised IsolationForest anomaly check for unknown zero-day deviations
+            anom_score, is_anom = self._anomaly_score(row)
+            anomaly_detected = bool(cls == "Normal" and not orphan_teardown and is_anom)
+            if anomaly_detected:
+                low_confidence = True
+                severity = "LOW"
+                actions = [{**dict(a), "auto": False} for a in ACTIONS["Probe"] if not a["auto"]]
+
+            shap = self._shap(row, pred)
             proto_name = {6: "TCP", 17: "UDP", 1: "ICMP"}.get(flow.protocol, f"P{flow.protocol}")
 
             alert_id = self.next_id
@@ -447,6 +539,10 @@ class Engine:
                 "confidence": conf,
                 "threshold": threshold,
                 "low_confidence": low_confidence,
+                "anomaly_score": anom_score,
+                "anomaly_detected": anomaly_detected,
+                "ip_context": ip_ctx,
+                "analyst_feedback": None,
                 "bytes": nbytes,
                 "packets": npackets,
                 "shap": shap,
@@ -454,9 +550,20 @@ class Engine:
                 "llm_source": "template",
                 "actions": actions,
                 "ground_truth": source_label,
+                "_features": row.astype(np.float32).tolist(),
             }
-            alert["explanation"] = template_explanation(alert)
-            alert["_row"] = row
+            base_expl = template_explanation(alert)
+            if slow_scan_escalated:
+                base_expl += (
+                    f" Corrélation 60 s : {ip_ctx['unique_ports_60s']} ports distincts visés par {flow.src_ip} "
+                    "(scan lent suspecté, validation analyste requise)."
+                )
+            elif anomaly_detected:
+                base_expl += (
+                    f" Détecteur IsolationForest (score {anom_score:+.3f} < {self.anomaly_threshold:+.3f}) : "
+                    "profil statistique atypique sur ce réseau, à vérifier."
+                )
+            alert["explanation"] = base_expl
 
             self.alerts[alert_id] = alert
             self.order.appendleft(alert_id)
@@ -465,8 +572,9 @@ class Engine:
                 self.alerts.pop(old, None)
                 self.llm_cache.pop(old, None)
 
+            is_threat = pred != 0 or anomaly_detected
             self.stats["total"] += 1
-            self.stats["threats"] += 1 if pred != 0 else 0
+            self.stats["threats"] += 1 if is_threat else 0
             self.stats["blocked"] += 1 if any(a["auto"] for a in actions) else 0
             self.by_type[cls] += 1
 
@@ -481,6 +589,9 @@ class Engine:
             return alert
 
     def ingest_pcap(self, pcap_path: Path | str) -> list[dict]:
+        # Automatically pause synthetic CICIDS2017 replay when analyzing real network traffic
+        with self.lock:
+            self.running = False
         reader = PcapReader(pcap_path)
         agg = FlowAggregator()
         flows: list[Flow] = []
@@ -502,10 +613,22 @@ class Engine:
     def _public(alert: dict) -> dict:
         return {k: v for k, v in alert.items() if not k.startswith("_")}
 
-    def list_alerts(self, limit: int = 30) -> list[dict]:
+    def list_alerts(
+        self,
+        limit: int = 0,
+        offset: int = 0,
+        since_id: int | None = None,
+    ) -> list[dict]:
         with self.lock:
-            ids = list(self.order)[:limit]
-            return [self._public(self.alerts[i]) for i in ids if i in self.alerts]
+            ids = [
+                i for i in self.order
+                if i in self.alerts and (since_id is None or i > since_id)
+            ]
+            if offset > 0:
+                ids = ids[offset:]
+            if limit and limit > 0:
+                ids = ids[:limit]
+            return [self._public(self.alerts[i]) for i in ids]
 
     def get_alert(self, alert_id: int) -> dict | None:
         with self.lock:
@@ -518,6 +641,8 @@ class Engine:
                 **self.stats,
                 "by_type": dict(self.by_type),
                 "model": "XGBoost",
+                "anomaly_detector": bool(self.anomaly_model),
+                "feedback_count": self.feedback_count,
                 "mode": self.source_mode,
                 "captured_flows": len(self.captured_flows_log),
             }
@@ -534,6 +659,8 @@ class Engine:
                 "classes": self.classes,
                 "features": self.n_features,
                 "thresholds": self.thresholds,
+                "anomaly_detector": bool(self.anomaly_model),
+                "anomaly_threshold": self.anomaly_threshold if self.anomaly_model else None,
             },
             "dataset": {
                 "source": self.meta["source"],
@@ -567,6 +694,87 @@ class Engine:
                 "executed_at": datetime.now().isoformat(timespec="seconds"),
                 "simulated": True,
             }
+
+    def _persist_feedback_record(self, record: dict) -> bool:
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        candidates = [
+            ART / "live-features" / "analyst_feedback.jsonl",
+            Path(tempfile.gettempdir()) / "aiids_analyst_feedback.jsonl",
+        ]
+        for path in candidates:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+                return True
+            except OSError:
+                continue
+        return False
+
+    def record_feedback(self, alert_id: int, verdict: str) -> dict:
+        if verdict not in {"false_positive", "confirmed_threat"}:
+            raise ValueError("verdict must be 'false_positive' or 'confirmed_threat'")
+        with self.lock:
+            alert = self.alerts.get(alert_id)
+            if alert is None:
+                raise KeyError(alert_id)
+
+            prev_type = alert.get("original_type") or alert["type"]
+            prev_was_threat = alert["type"] != "Normal" or bool(alert.get("anomaly_detected"))
+            raw_feats = alert.get("_features") or []
+            feat_map = {
+                self.features[i]: float(raw_feats[i])
+                for i in range(min(len(self.features), len(raw_feats)))
+            }
+
+            if verdict == "false_positive":
+                if prev_was_threat:
+                    self.stats["threats"] = max(0, self.stats["threats"] - 1)
+                if alert["type"] != "Normal":
+                    self.by_type[alert["type"]] = max(0, self.by_type.get(alert["type"], 1) - 1)
+                    self.by_type["Normal"] = self.by_type.get("Normal", 0) + 1
+                alert["original_type"] = prev_type
+                alert["type"] = "Normal"
+                alert["severity"] = "SAFE"
+                alert["low_confidence"] = False
+                alert["anomaly_detected"] = False
+                alert["actions"] = []
+                alert["analyst_feedback"] = "false_positive"
+                alert["explanation"] = (
+                    f"Corrigé par l'analyste : faux positif (initialement {prev_type}). "
+                    "Flux enregistré dans analyst_feedback.jsonl pour le prochain ré-entraînement."
+                )
+            else:
+                if not prev_was_threat:
+                    self.stats["threats"] += 1
+                alert["original_type"] = prev_type
+                alert["low_confidence"] = False
+                alert["severity"] = SEVERITY.get(alert["type"], "HIGH")
+                if alert["severity"] == "SAFE":
+                    alert["severity"] = "HIGH"
+                alert["analyst_feedback"] = "confirmed_threat"
+
+            self.feedback_count += 1
+            snapshot = self._public(alert)
+
+        saved = self._persist_feedback_record(
+            {
+                "recorded_at": datetime.now().isoformat(timespec="seconds"),
+                "alert_id": alert_id,
+                "verdict": verdict,
+                "original_type": prev_type,
+                "ip": snapshot["ip"],
+                "port": snapshot["port"],
+                "protocol": snapshot["protocol"],
+                "features": feat_map,
+            }
+        )
+        return {
+            "status": "ok",
+            "verdict": verdict,
+            "feedback_saved": saved,
+            "alert": snapshot,
+        }
 
     # -------------------------------------------------------------------- LLM
     def llm_state(self) -> dict:
@@ -758,6 +966,7 @@ class Engine:
             self.by_type = {c: 0 for c in self.classes}
             self.source_mode = "replay"
             self.captured_flows_log.clear()
+            self.ip_tracker.reset()
             self.next_id = 0
             self.replay = self.rng.permutation(len(self.X_test))
             self.ptr = 0

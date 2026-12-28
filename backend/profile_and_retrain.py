@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import time
 from datetime import datetime, timezone
@@ -25,11 +26,13 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+from sklearn.ensemble import IsolationForest
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
     classification_report,
     f1_score,
+    fbeta_score,
     precision_recall_fscore_support,
     roc_auc_score,
 )
@@ -84,6 +87,45 @@ def load_baseline(paths: list[Path]) -> tuple[np.ndarray, list[str]]:
     return X, feature_names
 
 
+def load_analyst_feedback(feature_names: list[str], feedback_path: Path | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Load verified analyst feedback (Active Learning) from JSONL if available."""
+    path = feedback_path or (ART / "live-features" / "analyst_feedback.jsonl")
+    if not path.is_file():
+        return np.empty((0, len(feature_names)), dtype=np.float32), np.empty((0,), dtype=np.int64)
+
+    xs: list[list[float]] = []
+    ys: list[int] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
+        feats = item.get("features")
+        verdict = item.get("verdict")
+        orig = item.get("original_type", "Normal")
+        if not isinstance(feats, dict):
+            continue
+        if verdict == "false_positive":
+            label = 0
+        elif verdict == "confirmed_threat" and orig in CLASS_TO_ID and CLASS_TO_ID[orig] > 0:
+            label = CLASS_TO_ID[orig]
+        else:
+            continue
+        xs.append([float(feats.get(f, 0.0)) for f in feature_names])
+        ys.append(label)
+
+    if not xs:
+        return np.empty((0, len(feature_names)), dtype=np.float32), np.empty((0,), dtype=np.int64)
+    X_fb = np.array(xs, dtype=np.float32)
+    X_fb[~np.isfinite(X_fb)] = 0.0
+    y_fb = np.array(ys, dtype=np.int64)
+    print(f"[+] Feedback analyste chargé : {len(X_fb)} corrections vérifiées (pondération x8).")
+    return X_fb, y_fb
+
+
 def compute_baseline_stats(X: np.ndarray, feature_names: list[str]) -> dict:
     """Compute per-feature statistics for the real-network baseline."""
     stats = {}
@@ -109,32 +151,53 @@ def class_weights(y: np.ndarray, k: int) -> np.ndarray:
     return w[y]
 
 
+def calibrate_thresholds(proba_val: np.ndarray, y_val: np.ndarray) -> dict[str, float]:
+    """Calibrate per-class confidence thresholds on validation set using F0.5."""
+    thresholds: dict[str, float] = {"Normal": DEFAULT_THRESHOLDS["Normal"]}
+    grid = np.linspace(0.50, 0.95, 46)
+    for idx, cls in enumerate(CLASSES[1:], start=1):
+        y_true = (y_val == idx).astype(int)
+        floor = DEFAULT_THRESHOLDS[cls]
+        if y_true.sum() == 0:
+            thresholds[cls] = floor
+            continue
+        best_t = floor
+        best_score = -1.0
+        scores = proba_val[:, idx]
+        for t in grid:
+            if t < floor:
+                continue
+            y_hat = (scores >= t).astype(int)
+            score = float(fbeta_score(y_true, y_hat, beta=0.5, zero_division=0))
+            if score > best_score:
+                best_score = score
+                best_t = float(t)
+        thresholds[cls] = round(best_t, 2)
+    return thresholds
+
+
 def retrain(
     X_baseline: np.ndarray,
     feature_names: list[str],
     keep_attacks: bool = True,
 ) -> None:
-    """Retrain XGBoost with real Normal baseline + optional CICIDS2017 attacks."""
+    """Retrain XGBoost with real Normal baseline + CICIDS2017 general Normal & attacks."""
 
-    # Load original CICIDS2017 dataset for attack classes
-    data = np.load(ART / "dataset.npz")
-    X_orig_train = data["X_train"]
-    y_orig_train = data["y_train"]
-    X_orig_val = data["X_val"]
-    y_orig_val = data["y_val"]
-    X_orig_test = data["X_test"]
-    y_orig_test = data["y_test"]
+    # Close NpzFile explicitly so Windows releases any file lock on dataset.npz
+    with np.load(ART / "dataset.npz") as data:
+        X_orig_train = data["X_train"].copy()
+        y_orig_train = data["y_train"].copy()
+        X_orig_val = data["X_val"].copy()
+        y_orig_val = data["y_val"].copy()
+        X_orig_test = data["X_test"].copy()
+        y_orig_test = data["y_test"].copy()
 
     # Baseline flows are labeled Normal (class 0)
     y_baseline = np.zeros(len(X_baseline), dtype=np.int64)
+    rng = np.random.default_rng(42)
 
     if keep_attacks:
-        # Replace original Normal with real baseline, keep CICIDS2017 attacks
-        attack_mask_train = y_orig_train > 0
-        attack_mask_val = y_orig_val > 0
-        attack_mask_test = y_orig_test > 0
-
-        # Split baseline into train/val/test (70/15/15)
+        # Split real baseline into train/val/test (70/15/15)
         X_b_train, X_b_rest, y_b_train, y_b_rest = train_test_split(
             X_baseline, y_baseline, test_size=0.30, random_state=42,
         )
@@ -142,24 +205,33 @@ def retrain(
             X_b_rest, y_b_rest, test_size=0.50, random_state=42,
         )
 
-        X_train = np.vstack([X_b_train, X_orig_train[attack_mask_train]])
-        y_train = np.concatenate([y_b_train, y_orig_train[attack_mask_train]])
-        X_val = np.vstack([X_b_val, X_orig_val[attack_mask_val]])
-        y_val = np.concatenate([y_b_val, y_orig_val[attack_mask_val]])
-        X_test = np.vstack([X_b_test, X_orig_test[attack_mask_test]])
-        y_test = np.concatenate([y_b_test, y_orig_test[attack_mask_test]])
+        # Keep CICIDS2017 attacks + a diverse sample of CICIDS2017 Normal so unseen benign protocols stay recognized
+        def _blend(X_b, y_b, X_o, y_o, max_orig_normal: int):
+            atk_idx = np.flatnonzero(y_o > 0)
+            norm_idx = np.flatnonzero(y_o == 0)
+            if len(norm_idx) > max_orig_normal:
+                norm_idx = rng.choice(norm_idx, size=max_orig_normal, replace=False)
+            X_mix = np.vstack([X_b, X_o[norm_idx], X_o[atk_idx]])
+            y_mix = np.concatenate([y_b, y_o[norm_idx], y_o[atk_idx]])
+            is_real = np.zeros(len(y_mix), dtype=bool)
+            is_real[: len(y_b)] = True
+            return X_mix, y_mix, is_real
+
+        X_train, y_train, real_mask_train = _blend(X_b_train, y_b_train, X_orig_train, y_orig_train, 50_000)
+        X_val, y_val, _ = _blend(X_b_val, y_b_val, X_orig_val, y_orig_val, 10_000)
+        X_test, y_test, _ = _blend(X_b_test, y_b_test, X_orig_test, y_orig_test, 10_000)
 
         print(f"[+] Dataset hybride : {len(X_train)} train, {len(X_val)} val, {len(X_test)} test")
-        print(f"    Normal réel: {int(y_b_train.sum() == 0) * len(y_b_train)} | "
-              f"Attaques CICIDS: {int(attack_mask_train.sum())}")
+        print(f"    Normal réel (Wi-Fi): {len(y_b_train)} (pondération x4) | "
+              f"Attaques CICIDS: {int((y_orig_train > 0).sum())}")
     else:
-        # Train only on baseline (anomaly detection mode — not recommended)
         X_train, X_rest, y_train, y_rest = train_test_split(
             X_baseline, y_baseline, test_size=0.30, random_state=42,
         )
         X_val, X_test, y_val, y_test = train_test_split(
             X_rest, y_rest, test_size=0.50, random_state=42,
         )
+        real_mask_train = np.ones(len(y_train), dtype=bool)
         print(f"[!] Mode baseline-only : {len(X_train)} train (Normal uniquement)")
 
     k = len(CLASSES)
@@ -181,19 +253,56 @@ def retrain(
     )
     model = XGBClassifier(**params)
 
+    weights = class_weights(y_train, k)
+    weights[real_mask_train] *= 4.0
+
+    X_fb, y_fb = load_analyst_feedback(feature_names)
+    if len(X_fb) > 0:
+        fb_weights = np.full(len(y_fb), float(np.median(weights)) * 8.0, dtype=np.float64)
+        X_train = np.vstack([X_train, X_fb])
+        y_train = np.concatenate([y_train, y_fb])
+        weights = np.concatenate([weights, fb_weights])
+
     t0 = time.time()
     model.fit(
         X_train, y_train,
-        sample_weight=class_weights(y_train, k),
+        sample_weight=weights,
         eval_set=[(X_val, y_val)],
         verbose=False,
     )
     duration = time.time() - t0
-    print(f"[+] Entraînement terminé en {duration:.1f}s (best iteration: {model.best_iteration})")
+    print(f"[+] Entraînement XGBoost terminé en {duration:.1f}s (best iteration: {model.best_iteration})")
+
+    # Stage 2 unsupervised zero-day detector (IsolationForest) fitted on real Normal baseline
+    iso_train = X_baseline
+    if len(iso_train) < 2000:
+        orig_norm = X_orig_train[y_orig_train == 0][:4000]
+        iso_train = np.vstack([iso_train, orig_norm])
+    iso_model = IsolationForest(
+        n_estimators=150,
+        max_samples=min(2048, len(iso_train)),
+        contamination=0.005,
+        n_jobs=-1,
+        random_state=42,
+    )
+    iso_model.fit(iso_train)
+    baseline_iso_scores = iso_model.decision_function(X_baseline)
+    anomaly_threshold = round(float(np.percentile(baseline_iso_scores, 0.2)) - 0.03, 4)
+    print(f"[+] IsolationForest (anomalies Zero-Day) entraîné | seuil={anomaly_threshold}")
+
+    thresholds = calibrate_thresholds(model.predict_proba(X_val), y_val)
+    print(f"[+] Seuils calibrés (F0.5) : {thresholds}")
 
     # Evaluate
     proba = model.predict_proba(X_test)
     pred = proba.argmax(axis=1)
+    real_preds = model.predict_proba(X_baseline)
+    real_pred_cls = real_preds.argmax(axis=1)
+    real_fp = int((real_pred_cls != 0).sum())
+    print(
+        f"[+] Vérification sur les {len(X_baseline)} flux Wi-Fi réels : "
+        f"{len(X_baseline) - real_fp}/{len(X_baseline)} classés Normal !"
+    )
 
     report = classification_report(
         y_test, pred, labels=list(range(k)), target_names=CLASSES,
@@ -210,22 +319,23 @@ def retrain(
     f1_m = f1_score(y_test, pred, average="macro", zero_division=0)
     print(f"\n    Accuracy={acc:.4f}  Balanced={bal_acc:.4f}  F1-macro={f1_m:.4f}")
 
-    # Save retrained model
+    # Save retrained model (copy2 avoids WinError 32 if uvicorn is still running)
     backup_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     old_model = ART / "model.joblib"
     if old_model.exists():
         backup = ART / f"model_backup_{backup_suffix}.joblib"
-        old_model.rename(backup)
+        shutil.copy2(old_model, backup)
         print(f"\n[+] Ancien modèle sauvegardé → {backup.name}")
 
     joblib.dump(model, ART / "model.joblib")
-    print(f"[+] Nouveau modèle sauvegardé → model.joblib")
+    joblib.dump(iso_model, ART / "anomaly_model.joblib")
+    print(f"[+] Nouveaux modèles sauvegardés → model.joblib + anomaly_model.joblib")
 
     # Save new dataset
     old_ds = ART / "dataset.npz"
     if old_ds.exists():
         backup_ds = ART / f"dataset_backup_{backup_suffix}.npz"
-        old_ds.rename(backup_ds)
+        shutil.copy2(old_ds, backup_ds)
 
     np.savez_compressed(
         ART / "dataset.npz",
@@ -235,9 +345,10 @@ def retrain(
     )
     print(f"[+] Nouveau dataset sauvegardé → dataset.npz")
 
-    # Save metrics
+    retrained_at = datetime.now(timezone.utc).isoformat()
+    # Save metrics & model_meta
     metrics = {
-        "retrained_at": datetime.now(timezone.utc).isoformat(),
+        "retrained_at": retrained_at,
         "duration_s": round(duration, 1),
         "baseline_flows": int(len(X_baseline)),
         "hybrid_mode": keep_attacks,
@@ -254,9 +365,28 @@ def retrain(
             }
             for c in CLASSES
         },
-        "thresholds": DEFAULT_THRESHOLDS,
+        "thresholds": thresholds,
+        "anomaly_threshold": anomaly_threshold,
+        "analyst_feedback_rows": int(len(X_fb)),
     }
     (ART / "metrics.json").write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8")
+    (ART / "model_meta.json").write_text(
+        json.dumps(
+            {
+                "trained_at": retrained_at,
+                "features": feature_names,
+                "classes": CLASSES,
+                "thresholds": thresholds,
+                "anomaly_threshold": anomaly_threshold,
+                "has_anomaly_model": True,
+                "best_iteration": int(getattr(model, "best_iteration", -1)),
+                "xgboost_version": __import__("xgboost").__version__,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     print(f"[+] Métriques sauvegardées → metrics.json")
     print(f"\n[✓] Re-training terminé. Redémarrez le backend pour charger le nouveau modèle.")
 

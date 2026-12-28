@@ -192,25 +192,39 @@ describe("Modular React UI components", () => {
     assert.match(html, /CAPTURE PCAP RÉELLE/);
     assert.match(html, /CRITICAL/);
     assert.match(html, /À VÉRIFIER/);
+    assert.match(html, /Menaces \(2\)/);
+    assert.match(html, /À vérifier \(1\)/);
+    assert.match(html, /Tout afficher/);
+    assert.match(html, /CSV \(2\)/);
+    assert.match(html, /Rechercher IP, port, proto/);
+    assert.match(html, /12:00:01/);
   });
 
   it("renders AlertInspector & ResolutionPanel human-in-the-loop guards", () => {
-    const sampleDos = makeSampleDos();
-    // High-confidence DoS shows one-click AUTO-RÉSOUDRE
+    const sampleDos = {
+      ...makeSampleDos(),
+      anomaly_score: 0.142,
+      ip_context: { flows_60s: 12, unique_ports_60s: 3, rst_ratio_60s: 0.25, slow_scan_detected: false },
+    };
+    // High-confidence DoS shows one-click AUTO-RÉSOUDRE, 60s IP context, IForest score & Analyst Feedback
     const dosHtml = renderToStaticMarkup(
       React.createElement(AlertInspector, {
         selected: sampleDos,
         resolved: {},
         apiOnline: true,
         llmLoading: false,
+        feedbackLoading: false,
         onClose: () => {},
         onExplain: () => {},
+        onFeedback: () => {},
         onExecute: () => {},
         onAutoAll: () => {},
       })
     );
     assert.match(dosHtml, /AUTO-RÉSOUDRE/);
     assert.match(dosHtml, /seuil 92%/);
+    assert.match(dosHtml, /IForest/);
+    assert.match(dosHtml, /Faux positif/);
 
     // U2R shows rare-class human validation guard and NO AUTO-RÉSOUDRE button
     const u2rPacket = {

@@ -239,6 +239,21 @@ class Flow:
         vector[~np.isfinite(vector)] = 0.0
         return vector
 
+    @property
+    def is_orphan_tcp_teardown(self) -> bool:
+        """True when a capture window only caught the trailing FIN/ACK close of an existing TCP flow."""
+        if self.protocol != 6:
+            return False
+        total_pkts = len(self.fwd_lens) + len(self.bwd_lens)
+        if total_pkts > 3:
+            return False
+        all_flags = self.fwd_flags + self.bwd_flags
+        # Never filter SYN, RST, PSH or URG packets (preserves all port scans & active probes)
+        if any(f & (0x02 | 0x04 | 0x08 | 0x20) for f in all_flags):
+            return False
+        max_len = max(self.fwd_lens + self.bwd_lens, default=0)
+        return max_len <= 80 and any(f & (0x01 | 0x10) for f in all_flags)
+
 
 class PcapReader:
     """Reads classic PCAP binary files (.pcap) without external dependencies."""

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+from sklearn.ensemble import IsolationForest
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
@@ -169,6 +170,22 @@ def main() -> None:
     proba_val = model.predict_proba(Xva)
     thresholds = calibrate_thresholds(proba_val, yva)
 
+    # Stage 2 unsupervised zero-day anomaly detector trained strictly on Normal flows
+    rng_iso = np.random.default_rng(42)
+    norm_tr_idx = np.flatnonzero(ytr == 0)
+    if len(norm_tr_idx) > 60_000:
+        norm_tr_idx = rng_iso.choice(norm_tr_idx, size=60_000, replace=False)
+    iso_model = IsolationForest(
+        n_estimators=150,
+        max_samples=min(2048, len(norm_tr_idx)),
+        contamination=0.005,
+        n_jobs=-1,
+        random_state=42,
+    )
+    iso_model.fit(Xtr[norm_tr_idx])
+    norm_val_scores = iso_model.decision_function(Xva[yva == 0])
+    anomaly_threshold = round(float(np.percentile(norm_val_scores, 0.25)) - 0.02, 4)
+
     X_all = np.vstack([Xtr, Xva, Xte])
     y_all = np.concatenate([ytr, yva, yte])
     u2r_cv = evaluate_u2r_cv(X_all, y_all, k)
@@ -230,6 +247,7 @@ def main() -> None:
         "per_class": per_class,
         "u2r_cv_5fold": u2r_cv,
         "thresholds": thresholds,
+        "anomaly_threshold": anomaly_threshold,
         "binary_attack": binary,
         "confusion_matrix": cm,
         "top_features_gain": top_gain,
@@ -237,6 +255,7 @@ def main() -> None:
     }
 
     joblib.dump(model, ART / "model.joblib")
+    joblib.dump(iso_model, ART / "anomaly_model.joblib")
     (ART / "metrics.json").write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8")
     (ART / "model_meta.json").write_text(
         json.dumps(
@@ -245,6 +264,8 @@ def main() -> None:
                 "features": features,
                 "classes": CLASSES,
                 "thresholds": thresholds,
+                "anomaly_threshold": anomaly_threshold,
+                "has_anomaly_model": True,
                 "best_iteration": metrics["best_iteration"],
                 "xgboost_version": __import__("xgboost").__version__,
             },

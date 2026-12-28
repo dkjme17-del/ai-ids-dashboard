@@ -1,8 +1,10 @@
 # AI-IDS Dashboard
 
-Dashboard de détection d'intrusion réseau : interface React/Vite, modèle **XGBoost** entraîné sur **CICIDS2017**, explications **SHAP** et analyse en français par **Gemini** (optionnel) ou **Ollama local** (repli).
+Dashboard de détection d'intrusion réseau : interface React/Vite modulaire, moteur hybride **XGBoost + IsolationForest** entraîné sur **CICIDS2017** et baseline réelle, mémoire comportementale **60 s par IP**, boucle d'**Active Learning** analyste, explications **SHAP** et analyse en français par **Gemini** (optionnel) ou **Ollama local** (repli).
 
-**État actuel : pilote hybride (rejeu CICIDS2017 + analyse PCAP réelle).** Par défaut, le flux rejoue le jeu de test CICIDS2017 avec IP **synthétiques** et actions **simulées**. Vous pouvez également **uploader une capture Wireshark/tcpdump (`.pcap`, jusqu'à 25 Mo)** directement depuis l'interface ou capturer passivement les flux locaux (`live_sniff.py`) puis **ré-entraîner un modèle hybride** adapté à votre réseau (`profile_and_retrain.py`). Aucune action système (iptables/kill) n'est exécutée automatiquement sur l'hôte.
+![Aperçu AI-IDS Dashboard](screenshots/linkedin_2_dos_shap_resolution.png)
+
+**État actuel : pilote hybride (rejeu CICIDS2017 + écoute temps réel `--live-wifi` / PCAP).** Par défaut, le flux rejoue le jeu de test CICIDS2017 avec IP **synthétiques** et actions **simulées**. Vous pouvez également **écouter votre interface réseau en direct** (`python backend/live_sniff.py --live-wifi`), **uploader une capture Wireshark/tcpdump (`.pcap`, jusqu'à 25 Mo)** depuis l'interface, corriger les faux positifs en un clic (*Active Learning*), puis **ré-entraîner le double moteur** adapté à votre réseau (`profile_and_retrain.py`). Aucune action système (iptables/kill) n'est exécutée automatiquement sur l'hôte.
 
 ## Architecture
 
@@ -120,8 +122,8 @@ npm run lint
 npm run build
 ```
 
-- **Backend (`pytest`, 17 tests)** : authentification, 401/413/429, `/ready`, contrat `/explain`, ingestion binaire `.pcap` / rejet `.pcapng`, calibration des seuils & garde-fou U2R, validation de configuration et logs JSON structurés (LLM mocké, 0 appel réseau).
-- **Frontend (`node --test`, 10 tests)** : client HTTP (`ApiError`, `X-Request-ID`, upload PCAP), invariants de seuils/actions et rendu des composants React modulaires (`HeaderBar`, `StatsStrip`, `AlertTable`, `AlertInspector`, `ResolutionPanel`, `App`).
+- **Backend (`pytest`, 20 tests)** : authentification, 401/413/429, `/ready`, contrat `/explain`, ingestion binaire `.pcap` / rejet `.pcapng`, filtre anti-fragments TCP `FIN/ACK`, corrélation de scan lent 60 s, feedback analyste (`/feedback`), historique complet (`limit=0` & `since_id`), calibration des seuils & garde-fou U2R, validation de configuration et logs JSON structurés.
+- **Frontend (`node --test`, 10 tests)** : client HTTP (`ApiError`, `X-Request-ID`, upload PCAP), invariants de seuils/actions et rendu des composants React modulaires (`HeaderBar`, `StatsStrip`, `AlertTable` avec filtres/CSV, `AlertInspector` avec contexte 60 s / `IForest` / feedback, `ResolutionPanel`, `App`).
 
 ## API
 
@@ -131,10 +133,11 @@ Toutes les routes `/api/*` exigent `X-API-Token: <token>` ou `Authorization: Bea
 | --- | --- | --- | --- |
 | GET | `/healthz` | non | liveness (processus vivant) |
 | GET | `/ready` | non | readiness (modèle chargé) |
-| GET | `/api/health` | oui | état du modèle, du flux, de Gemini et d'Ollama |
-| GET | `/api/alerts?limit=30` | oui | dernières alertes (1–200) |
+| GET | `/api/health` | oui | état des modèles (`XGBoost` + `IsolationForest`), du flux, de Gemini et d'Ollama |
+| GET | `/api/alerts?limit=0&since_id=...` | oui | historique complet des alertes (jusqu'à 10 000, ou delta incrémental) |
 | GET | `/api/alerts/{id}` | oui | détail d'une alerte |
 | POST | `/api/alerts/{id}/explain` | oui | explication LLM (cache par alerte) |
+| POST | `/api/alerts/{id}/feedback` | oui | boucle *Active Learning* (`false_positive` ou `confirmed_threat`) |
 | GET | `/api/stats` | oui | compteurs globaux et par type |
 | POST | `/api/actions` | oui | exécute une action (simulée) |
 | POST | `/api/control` | oui | pause / reprise du flux |

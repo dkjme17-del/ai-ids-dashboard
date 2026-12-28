@@ -235,3 +235,84 @@ def test_u2r_and_low_confidence_disable_auto_mitigation():
     assert threshold >= 0.85
     assert dos_sev == "LOW"
     assert all(not a["auto"] for a in dos_actions)
+
+
+def test_alerts_full_history_and_since_id_delta(client):
+    api.engine.emit()
+    api.engine.emit()
+    all_alerts = client.get("/api/alerts?limit=0", headers=auth(ip="192.0.2.64"))
+    assert all_alerts.status_code == 200
+    items = all_alerts.json()
+    assert len(items) >= 2
+    newest_id = items[0]["id"]
+    prev_id = items[1]["id"]
+
+    delta = client.get(f"/api/alerts?limit=0&since_id={prev_id}", headers=auth(ip="192.0.2.64"))
+    assert delta.status_code == 200
+    delta_items = delta.json()
+    assert len(delta_items) == 1
+    assert delta_items[0]["id"] == newest_id
+
+
+def test_orphan_tcp_teardown_and_60s_slow_scan_tracker():
+    from flow_meter import Flow, PacketInfo
+
+    # 1) 2-packet port-80 FIN/ACK close fragment should be recognized as orphan teardown -> Normal
+    p1 = PacketInfo(
+        timestamp=500.0, src_ip="192.168.1.18", dst_ip="204.79.197.200",
+        src_port=51000, dst_port=80, protocol=6,
+        total_len=52, header_len=52, payload_len=0, tcp_flags=0x11, win_size=512,
+    )
+    p2 = PacketInfo(
+        timestamp=500.02, src_ip="204.79.197.200", dst_ip="192.168.1.18",
+        src_port=80, dst_port=51000, protocol=6,
+        total_len=52, header_len=52, payload_len=0, tcp_flags=0x11, win_size=512,
+    )
+    teardown_flow = Flow(p1)
+    teardown_flow.add_packet(p2, is_forward=False)
+    assert teardown_flow.is_orphan_tcp_teardown is True
+    alert_td = api.engine.ingest_flow(teardown_flow)
+    assert alert_td["type"] == "Normal"
+    assert alert_td["low_confidence"] is False
+
+    # 2) 15 distinct destination ports within 60s from same source IP triggers slow_scan_detected
+    last_alert = None
+    for idx in range(15):
+        sp = PacketInfo(
+            timestamp=600.0 + idx * 1.5, src_ip="198.51.100.250", dst_ip="192.168.1.18",
+            src_port=40000 + idx, dst_port=2000 + idx, protocol=6,
+            total_len=60, header_len=40, payload_len=20, tcp_flags=0x02, win_size=1024,
+        )
+        last_alert = api.engine.ingest_flow(Flow(sp))
+    assert last_alert is not None
+    assert last_alert["ip_context"]["unique_ports_60s"] >= 15
+    assert last_alert["ip_context"]["slow_scan_detected"] is True
+    assert last_alert["type"] != "Normal"
+
+
+def test_analyst_feedback_endpoint(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        api.engine,
+        "_persist_feedback_record",
+        lambda rec: (tmp_path / "fb.jsonl").write_text(json.dumps(rec), encoding="utf-8") is None or True,
+    )
+    emitted = api.engine.emit()
+    aid = emitted["id"]
+
+    bad = client.post(
+        f"/api/alerts/{aid}/feedback",
+        json={"verdict": "unknown_verdict"},
+        headers=auth(ip="192.0.2.65"),
+    )
+    assert bad.status_code == 400
+
+    res = client.post(
+        f"/api/alerts/{aid}/feedback",
+        json={"verdict": "false_positive"},
+        headers=auth(ip="192.0.2.65"),
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert body["alert"]["type"] == "Normal"
+    assert body["alert"]["analyst_feedback"] == "false_positive"

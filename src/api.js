@@ -42,13 +42,26 @@ async function request(path, { timeout = 8000, ...options } = {}) {
 
 export const getHealth = () => request("/api/health", { timeout: 4000 });
 
-export const getAlerts = (limit = 30) =>
-  request(`/api/alerts?limit=${limit}`, { timeout: 5000 });
+export const getAlerts = (limit = 0, { sinceId = null, offset = 0 } = {}) => {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (offset > 0) params.set("offset", String(offset));
+  if (sinceId !== null && sinceId >= 0) params.set("since_id", String(sinceId));
+  return request(`/api/alerts?${params.toString()}`, {
+    timeout: limit === 0 && sinceId === null ? 15000 : 6000,
+  });
+};
 
 export const getStats = () => request("/api/stats", { timeout: 5000 });
 
 export const explainAlert = (id) =>
   request(`/api/alerts/${id}/explain`, { method: "POST", timeout: 200000 });
+
+export const sendFeedback = (alertId, verdict) =>
+  request(`/api/alerts/${alertId}/feedback`, {
+    method: "POST",
+    body: JSON.stringify({ verdict }),
+  });
 
 export const executeAction = (alertId, actionId) =>
   request("/api/actions", {

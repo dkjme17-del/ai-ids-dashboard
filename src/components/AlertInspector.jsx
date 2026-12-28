@@ -7,8 +7,10 @@ export default function AlertInspector({
   resolved,
   apiOnline,
   llmLoading,
+  feedbackLoading,
   onClose,
   onExplain,
+  onFeedback,
   onExecute,
   onAutoAll,
 }) {
@@ -17,6 +19,12 @@ export default function AlertInspector({
   const shapMax = selected.shap?.length
     ? Math.max(1e-9, ...selected.shap.map((s) => Math.abs(parseFloat(s.value))))
     : 1;
+
+  const badgeText = selected.anomaly_detected
+    ? "ANOMALIE ZERO-DAY · À VÉRIFIER"
+    : selected.low_confidence
+      ? "SOUS SEUIL · À VÉRIFIER"
+      : sev;
 
   const metadata = [
     ["IP", selected.ip],
@@ -31,6 +39,12 @@ export default function AlertInspector({
         : `${(selected.confidence * 100).toFixed(1)}%`,
     ],
   ];
+
+  const ipCtx = selected.ip_context;
+  const showFeedbackActions =
+    apiOnline &&
+    !selected.analyst_feedback &&
+    (selected.type !== "Normal" || selected.anomaly_detected);
 
   return (
     <aside className="side panel" aria-label="Analyse et résolution de l'alerte">
@@ -55,7 +69,7 @@ export default function AlertInspector({
       </div>
 
       <div className="inspector-section" style={{ padding: "12px 14px" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
           <PulseDot color={ATTACK_COLORS[selected.type]} />
           <span
             style={{
@@ -77,9 +91,10 @@ export default function AlertInspector({
               border: `1px solid ${sevColor}44`,
             }}
           >
-            {selected.low_confidence ? "SOUS SEUIL · À VÉRIFIER" : sev}
+            {badgeText}
           </span>
         </div>
+
         <div className="meta-grid">
           {metadata.map(([k, v]) => (
             <div key={k} className="meta-card">
@@ -88,7 +103,133 @@ export default function AlertInspector({
             </div>
           ))}
         </div>
+
+        {(ipCtx || selected.anomaly_score != null) && (
+          <div
+            style={{
+              marginTop: 8,
+              background: "#090d14",
+              border: "1px solid #1a2d45",
+              borderRadius: 4,
+              padding: "6px 9px",
+              display: "flex",
+              justifyContent: "space-between",
+              gap: 6,
+              flexWrap: "wrap",
+              fontSize: 8.5,
+              color: "#5d87a8",
+            }}
+          >
+            {ipCtx && (
+              <>
+                <span>
+                  🌐 60s : <strong style={{ color: "#9cc4e4" }}>{ipCtx.flows_60s}</strong> flux
+                </span>
+                <span>
+                  Ports :{" "}
+                  <strong
+                    style={{ color: ipCtx.slow_scan_detected ? "#ff9900" : "#9cc4e4" }}
+                  >
+                    {ipCtx.unique_ports_60s}
+                  </strong>
+                </span>
+                <span>
+                  RST : <strong style={{ color: "#9cc4e4" }}>{Math.round(ipCtx.rst_ratio_60s * 100)}%</strong>
+                </span>
+              </>
+            )}
+            {selected.anomaly_score != null && (
+              <span title="Score IsolationForest (positif = habituel, très négatif = anomalie hors profil)">
+                IForest :{" "}
+                <strong
+                  style={{ color: selected.anomaly_detected ? "#ff9900" : "#00e5a0" }}
+                >
+                  {selected.anomaly_score >= 0 ? "+" : ""}
+                  {Number(selected.anomaly_score).toFixed(3)}
+                </strong>
+              </span>
+            )}
+          </div>
+        )}
       </div>
+
+      {(showFeedbackActions || selected.analyst_feedback) && (
+        <div className="inspector-section">
+          <div className="section-title" style={{ marginBottom: 6 }}>
+            🎯 FEEDBACK ANALYSTE (ACTIVE LEARNING)
+          </div>
+          {selected.analyst_feedback === "false_positive" && (
+            <div
+              style={{
+                background: "rgba(0,229,160,0.08)",
+                border: "1px solid #00e5a044",
+                borderRadius: 4,
+                padding: "6px 8px",
+                fontSize: 8.5,
+                color: "#00e5a0",
+              }}
+            >
+              ✓ Reclassé en Normal (faux positif enregistré pour le prochain ré-entraînement).
+            </div>
+          )}
+          {selected.analyst_feedback === "confirmed_threat" && (
+            <div
+              style={{
+                background: "rgba(255,153,0,0.1)",
+                border: "1px solid #ff990044",
+                borderRadius: 4,
+                padding: "6px 8px",
+                fontSize: 8.5,
+                color: "#ffb84d",
+              }}
+            >
+              ✓ Menace confirmée par l&apos;analyste (enregistrée pour le prochain ré-entraînement).
+            </div>
+          )}
+          {showFeedbackActions && (
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                disabled={feedbackLoading}
+                onClick={() => onFeedback("false_positive")}
+                style={{
+                  flex: 1,
+                  padding: "6px 8px",
+                  background: "#0d261e",
+                  color: "#00e5a0",
+                  border: "1px solid #00e5a055",
+                  borderRadius: 4,
+                  fontSize: 8.5,
+                  fontFamily: "inherit",
+                  cursor: feedbackLoading ? "default" : "pointer",
+                }}
+              >
+                ✅ Faux positif (Légitime)
+              </button>
+              {selected.low_confidence && selected.type !== "Normal" && (
+                <button
+                  type="button"
+                  disabled={feedbackLoading}
+                  onClick={() => onFeedback("confirmed_threat")}
+                  style={{
+                    flex: 1,
+                    padding: "6px 8px",
+                    background: "#2a1810",
+                    color: "#ff9900",
+                    border: "1px solid #ff990055",
+                    borderRadius: 4,
+                    fontSize: 8.5,
+                    fontFamily: "inherit",
+                    cursor: feedbackLoading ? "default" : "pointer",
+                  }}
+                >
+                  ⚠ Confirmer menace
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="inspector-section">
         <div className="section-title" style={{ marginBottom: 8 }}>

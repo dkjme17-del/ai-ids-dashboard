@@ -13,6 +13,7 @@ dist-ssr
 *.local
 
 # Python backend
+.venv/
 backend/.venv
 __pycache__
 backend/.pytest_cache
@@ -23,6 +24,7 @@ backend/artifacts/dataset.npz
 backend/artifacts/*_backup_*
 backend/artifacts/live-features/
 backend/artifacts/baseline_stats.json
+**/captured_flows_*.json
 
 # Raw training dataset (CICIDS2017 CSVs > 100 MB GitHub limit)
 MachineLearningCVE/

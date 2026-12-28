@@ -5,6 +5,7 @@ import {
   getAlerts,
   getStats,
   explainAlert,
+  sendFeedback,
   executeAction,
   resetServer,
   setServerRunning,
@@ -31,6 +32,7 @@ export default function App() {
   const [apiOnline, setApiOnline] = useState(null);
   const [apiError, setApiError] = useState(null);
   const [llmLoading, setLlmLoading] = useState(false);
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
   const [uploadingPcap, setUploadingPcap] = useState(false);
   const [pcapStatus, setPcapStatus] = useState(null);
 
@@ -73,7 +75,11 @@ export default function App() {
       let cancelled = false;
       const poll = async () => {
         try {
-          const [list, st] = await Promise.all([getAlerts(30), getStats()]);
+          const isInitial = lastIdRef.current < 0;
+          const [list, st] = await Promise.all([
+            isInitial ? getAlerts(0) : getAlerts(0, { sinceId: lastIdRef.current }),
+            getStats(),
+          ]);
           if (cancelled) return;
           setStats({
             total: st.total,
@@ -83,13 +89,20 @@ export default function App() {
             captured_flows: st.captured_flows || 0,
             mode: st.mode || "replay",
           });
-          if (list.length && list[0].id < lastIdRef.current) lastIdRef.current = -1;
-          const fresh = list.filter((a) => a.id > lastIdRef.current).sort((a, b) => a.id - b.id);
+
+          // Detect server reset
+          if (!isInitial && st.total === 0) {
+            lastIdRef.current = -1;
+            setPackets([]);
+            return;
+          }
+
+          const fresh = [...list].sort((a, b) => a.id - b.id);
           if (fresh.length) {
             lastIdRef.current = fresh[fresh.length - 1].id;
             setHistory((prev) => {
               const next = { ...prev };
-              fresh.forEach((p) =>
+              fresh.slice(-20).forEach((p) =>
                 Object.keys(next).forEach((k) => {
                   next[k] = [...next[k], k === p.type ? 1 : 0].slice(-20);
                 })
@@ -97,10 +110,18 @@ export default function App() {
               return next;
             });
             setTrafficSpark((prev) =>
-              [...prev, ...fresh.map((a) => Math.floor(a.bytes / 100))].slice(-20)
+              [...prev, ...fresh.slice(-20).map((a) => Math.floor(a.bytes / 100))].slice(-20)
             );
           }
-          setPackets(list);
+
+          if (isInitial) {
+            setPackets(list);
+          } else if (list.length) {
+            setPackets((prev) => {
+              const seen = new Set(list.map((a) => a.id));
+              return [...list, ...prev.filter((a) => !seen.has(a.id))].slice(0, 10000);
+            });
+          }
         } catch (err) {
           if (!cancelled) {
             setApiOnline(false);
@@ -119,7 +140,7 @@ export default function App() {
     intervalRef.current = setInterval(() => {
       const p = generatePacket(++idRef.current);
       const hasAuto = p.actions.some((a) => a.auto);
-      setPackets((prev) => [p, ...prev].slice(0, 30));
+      setPackets((prev) => [p, ...prev].slice(0, 10000));
       setStats((prev) => ({
         ...prev,
         total: prev.total + 1,
@@ -213,6 +234,35 @@ export default function App() {
     }
   };
 
+  const handleFeedback = async (verdict) => {
+    if (!selected || feedbackLoading || !apiOnline) return;
+    const id = selected.id;
+    setFeedbackLoading(true);
+    try {
+      const res = await sendFeedback(id, verdict);
+      if (res?.alert) {
+        setSelected((cur) => (cur && cur.id === id ? res.alert : cur));
+        setPackets((prev) => prev.map((p) => (p.id === id ? res.alert : p)));
+      }
+      const st = await getStats();
+      setStats({
+        total: st.total,
+        threats: st.threats,
+        blocked: st.blocked,
+        resolved: st.resolved,
+        captured_flows: st.captured_flows || 0,
+        mode: st.mode || "replay",
+      });
+    } catch (err) {
+      setPcapStatus({
+        type: "error",
+        message: `Erreur feedback : ${err.message || "Échec"}`,
+      });
+    } finally {
+      setFeedbackLoading(false);
+    }
+  };
+
   const handleReset = async () => {
     if (apiOnline) {
       try {
@@ -257,7 +307,10 @@ export default function App() {
         type: "success",
         message: `✓ Analyse réussie (${file.name}) : ${res.flows_detected} flux réels extraits, ${res.threats_detected} menace(s) détectée(s) !`,
       });
-      const [list, st] = await Promise.all([getAlerts(30), getStats()]);
+      const [list, st] = await Promise.all([getAlerts(0), getStats()]);
+      if (list.length) {
+        lastIdRef.current = Math.max(...list.map((a) => a.id));
+      }
       setPackets(list);
       setStats({
         total: st.total,
@@ -345,8 +398,10 @@ export default function App() {
             resolved={selResolved}
             apiOnline={apiOnline}
             llmLoading={llmLoading}
+            feedbackLoading={feedbackLoading}
             onClose={() => setSelected(null)}
             onExplain={handleExplain}
+            onFeedback={handleFeedback}
             onExecute={(actionId) => handleExecute(selected.id, actionId)}
             onAutoAll={() => handleAutoAll(selected)}
           />

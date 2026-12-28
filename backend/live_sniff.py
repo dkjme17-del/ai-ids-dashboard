@@ -22,9 +22,12 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -32,6 +35,27 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 from flow_meter import Flow, FlowAggregator, PacketInfo, PcapReader
+
+BASE = Path(__file__).resolve().parent
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+_load_dotenv(BASE / ".env")
 
 API_URL = os.environ.get("AIIDS_API_URL", "http://127.0.0.1:8000")
 API_TOKEN = os.environ.get("API_TOKEN", "")
@@ -245,11 +269,98 @@ def live_capture(
         print(f"[*] Capture terminée : {packet_count} paquets, {flow_count} flux journalisés.")
 
 
+def _find_dumpcap() -> str | None:
+    found = shutil.which("dumpcap")
+    if found:
+        return found
+    win_default = Path(r"C:\Program Files\Wireshark\dumpcap.exe")
+    if win_default.is_file():
+        return str(win_default)
+    return None
+
+
+def _api_post_json(path: str, payload: dict | None, api_url: str, token: str) -> None:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    req = urllib.request.Request(
+        f"{api_url.rstrip('/')}{path}",
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            **({"X-API-Token": token} if token else {}),
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10):
+        pass
+
+
+def live_wifi_stream(
+    interface: str = "Wi-Fi",
+    slice_s: int = 15,
+    api_url: str = API_URL,
+    token: str = API_TOKEN,
+    reset_first: bool = True,
+) -> None:
+    """Continuously captures live interface slices via dumpcap and streams them to /api/pcap."""
+    dumpcap = _find_dumpcap()
+    if not dumpcap:
+        print("[!] Wireshark dumpcap introuvable. Installez Wireshark/Npcap.", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        _api_post_json("/api/control", {"running": False}, api_url, token)
+        if reset_first:
+            _api_post_json("/api/reset", None, api_url, token)
+    except Exception as exc:
+        print(f"[!] API inaccessible sur {api_url} : {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    fd, tmp_raw = tempfile.mkstemp(prefix="aiids_live_", suffix=".pcap")
+    os.close(fd)
+    slice_path = Path(tmp_raw)
+    print(f"[+] Écoute temps réel active sur '{interface}' (fenêtres de {slice_s}s) → {api_url}")
+    print("[*] Le rejeu fictif CICIDS2017 est coupé. Appuyez sur Ctrl+C pour arrêter.")
+    try:
+        while True:
+            proc = subprocess.run(
+                [dumpcap, "-Q", "-i", interface, "-F", "pcap", "-a", f"duration:{slice_s}", "-w", str(slice_path)],
+                check=False,
+            )
+            if proc.returncode != 0 or not slice_path.is_file() or slice_path.stat().st_size <= 24:
+                continue
+            res = send_pcap_to_api(slice_path, api_url=api_url, token=token)
+            now_s = datetime.now().strftime("%H:%M:%S")
+            print(
+                f"[{now_s}] +{res.get('flows_detected', 0):3d} flux réels | "
+                f"{res.get('threats_detected', 0)} alerte(s)"
+            )
+    except KeyboardInterrupt:
+        print("\n[*] Arrêt de l'écoute temps réel.")
+    finally:
+        slice_path.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AI-IDS Live Sniffer & PCAP Ingestor")
     parser.add_argument("--pcap", help="Chemin vers un fichier .pcap à analyser")
+    parser.add_argument(
+        "--live-wifi",
+        action="store_true",
+        help="Écoute temps réel continue via Wireshark dumpcap vers le Dashboard",
+    )
+    parser.add_argument(
+        "--slice-seconds",
+        type=int,
+        default=15,
+        help="Durée en secondes de chaque tranche en mode --live-wifi (défaut: 15)",
+    )
+    parser.add_argument(
+        "--no-reset",
+        action="store_true",
+        help="Ne pas vider les alertes existantes au démarrage de --live-wifi",
+    )
     parser.add_argument("--ip", help="Adresse IP locale à écouter (Windows)")
-    parser.add_argument("--interface", help="Nom de l'interface réseau (Linux, ex: eth0)")
+    parser.add_argument("--interface", help="Nom de l'interface réseau (ex: Wi-Fi, eth0)")
     parser.add_argument("--api", default=API_URL, help="URL de l'API AI-IDS")
     parser.add_argument("--token", default=API_TOKEN, help="Jeton d'authentification X-API-Token")
     parser.add_argument(
@@ -271,7 +382,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if args.pcap:
+    if args.live_wifi:
+        iface = args.interface or ("Wi-Fi" if platform.system() == "Windows" else "eth0")
+        live_wifi_stream(
+            interface=iface,
+            slice_s=max(3, min(120, args.slice_seconds)),
+            api_url=args.api,
+            token=args.token,
+            reset_first=not args.no_reset,
+        )
+    elif args.pcap:
         path = Path(args.pcap)
         if not path.is_file():
             print(f"[!] Fichier introuvable : {path}", file=sys.stderr)

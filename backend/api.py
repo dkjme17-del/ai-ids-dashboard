@@ -327,6 +327,10 @@ class ControlBody(BaseModel):
     running: bool
 
 
+class FeedbackBody(BaseModel):
+    verdict: str
+
+
 @app.get("/healthz")
 def healthz() -> dict:
     """Liveness: proves the process is up, no model or LLM probe."""
@@ -357,8 +361,12 @@ def health() -> dict:
 
 
 @app.get("/api/alerts")
-def list_alerts(limit: int = Query(30, ge=1, le=200)) -> list[dict]:
-    return engine.list_alerts(limit)
+def list_alerts(
+    limit: int = Query(0, ge=0, le=50000),
+    offset: int = Query(0, ge=0),
+    since_id: int | None = Query(None),
+) -> list[dict]:
+    return engine.list_alerts(limit=limit, offset=offset, since_id=since_id)
 
 
 @app.get("/api/alerts/{alert_id}")
@@ -375,6 +383,16 @@ def explain_alert(alert_id: int) -> dict:
         return engine.explain(alert_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Alerte inconnue") from None
+
+
+@app.post("/api/alerts/{alert_id}/feedback")
+def feedback_alert(alert_id: int, body: FeedbackBody) -> dict:
+    try:
+        return engine.record_feedback(alert_id, body.verdict)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Alerte inconnue") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @app.get("/api/stats")

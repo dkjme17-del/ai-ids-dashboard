@@ -1,5 +1,5 @@
 {
-  "trained_at": "2026-12-26T10:17:34.622063+00:00",
+  "trained_at": "2026-12-28T11:57:19.562012+00:00",
   "features": [
     "destination_port",
     "flow_duration",
@@ -81,10 +81,12 @@
   "thresholds": {
     "Normal": 0.5,
     "DoS": 0.92,
-    "Probe": 0.84,
-    "R2L": 0.85,
+    "Probe": 0.81,
+    "R2L": 0.8,
     "U2R": 0.86
   },
-  "best_iteration": 181,
+  "anomaly_threshold": -0.0647,
+  "has_anomaly_model": true,
+  "best_iteration": 219,
   "xgboost_version": "2.1.4"
 }
